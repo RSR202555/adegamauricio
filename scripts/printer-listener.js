@@ -7,39 +7,77 @@
 
 const { createClient } = require('@supabase/supabase-js');
 const http = require('http');
-const { exec } = require('child_process');
+const { execFile } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
 
-// Carrega credenciais do .env.local sem expor segredos no repositório
-function loadEnv() {
-  const envPath = path.resolve(__dirname, '..', '.env.local');
-  if (fs.existsSync(envPath)) {
-    const lines = fs.readFileSync(envPath, 'utf-8').split(/\r?\n/);
-    lines.forEach(line => {
-      const match = line.match(/^\s*([\w.-]+)\s*=\s*(.*)?\s*$/);
-      if (match) {
-        const key = match[1];
-        let val = match[2] || '';
-        if (val.startsWith('"') && val.endsWith('"')) val = val.slice(1, -1);
-        if (val.startsWith("'") && val.endsWith("'")) val = val.slice(1, -1);
-        process.env[key] = val;
-      }
-    });
+function loadEnvFile(envPath, protectedKeys) {
+  if (!fs.existsSync(envPath)) return;
+  const lines = fs.readFileSync(envPath, 'utf-8').split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const match = line.match(/^\s*([\w.-]+)\s*=\s*(.*)?\s*$/);
+    if (!match) continue;
+    const key = match[1];
+    if (protectedKeys.has(key)) continue;
+    let val = (match[2] || '').trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    process.env[key] = val;
   }
+}
+
+// Carrega credenciais do .env / .env.local sem expor segredos no repositório
+function loadEnv() {
+  const protectedKeys = new Set(Object.keys(process.env));
+  const rootDir = path.resolve(__dirname, '..');
+  loadEnvFile(path.join(rootDir, '.env'), protectedKeys);
+  loadEnvFile(path.join(rootDir, '.env.local'), protectedKeys);
 }
 loadEnv();
 
-const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL;
-const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+const SUPABASE_URL = (process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
+const SUPABASE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '').trim();
+const AGENT_TOKEN = (process.env.PRINTER_AGENT_TOKEN || '').trim();
 const PRINTER_NAME = process.env.PRINTER_NAME || 'POS-80(copy of 3)';
-const HTTP_PORT = 9123;
+const HTTP_PORT = Number(process.env.PORT || 9123);
+const MAX_BODY_BYTES = 1024 * 1024;
+const ALLOWED_ORIGINS = new Set(
+  (process.env.PRINTER_ALLOWED_ORIGINS || 'http://localhost:3000,http://127.0.0.1:3000')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean)
+);
+
+if (!SUPABASE_URL || !SUPABASE_KEY) {
+  console.error('[ERRO] Variaveis NEXT_PUBLIC_SUPABASE_URL e SUPABASE_SERVICE_ROLE_KEY (ou ANON_KEY) nao configuradas.');
+  process.exit(1);
+}
+
+function isAuthorized(req) {
+  if (!AGENT_TOKEN) return false;
+  const authHeader = req.headers['authorization'];
+  if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
+    return false;
+  }
+  const provided = authHeader.slice(7).trim();
+  const expectedBuf = Buffer.from(AGENT_TOKEN, 'utf8');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  if (expectedBuf.length !== providedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+}
 
 console.log('===============================================================');
 console.log('   ADEGA MAURICIO - SERVICO DE IMPRESSAO SILENCIOSA EM EXECUCAO');
 console.log('   Impressora Alvo:', PRINTER_NAME);
 console.log('   Porta Local:', HTTP_PORT);
+console.log('   HTTP /print:', AGENT_TOKEN ? 'PROTEGIDO POR TOKEN' : 'DESATIVADO (PRINTER_AGENT_TOKEN ausente)');
 console.log('   Conectando ao banco de dados Supabase...');
 console.log('===============================================================');
 
@@ -147,18 +185,20 @@ function dispatchRawToPrinter(receiptText, saleId = '000000') {
     fs.writeFileSync(tempFile, receiptText, { encoding: 'utf-8' });
 
     const scriptPath = path.resolve(__dirname, 'print-raw.ps1');
-    const psCmd = `powershell -NoProfile -ExecutionPolicy Bypass -File "${scriptPath}" -PrinterName "${PRINTER_NAME}" -FilePath "${tempFile}"`;
-
-    exec(psCmd, (err, stdout, stderr) => {
-      try { fs.unlinkSync(tempFile); } catch {}
-      if (err) {
-        console.error('[ERRO IMPRESSORA]', err.message, stderr);
-        reject(err);
-      } else {
-        console.log(`[SUCESSO] Cupom #${saleId} impresso diretamente na POS-80!`);
-        resolve(stdout);
+    execFile(
+      'powershell',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, '-PrinterName', PRINTER_NAME, '-FilePath', tempFile],
+      (err, stdout, stderr) => {
+        try { fs.unlinkSync(tempFile); } catch {}
+        if (err) {
+          console.error('[ERRO IMPRESSORA]', err.message, stderr);
+          reject(err);
+        } else {
+          console.log(`[SUCESSO] Cupom #${saleId} impresso diretamente na POS-80!`);
+          resolve(stdout);
+        }
       }
-    });
+    );
   });
 }
 
@@ -190,10 +230,13 @@ async function printSale(sale) {
 // SERVIDOR HTTP LOCAL PARA REIMPRESSÕES OU DISPAROS DIRETOS
 // -------------------------------------------------------------
 const server = http.createServer((req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  const origin = req.headers['origin'];
+  if (origin && ALLOWED_ORIGINS.has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-  res.setHeader('Access-Control-Allow-Private-Network', 'true');
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
@@ -203,14 +246,39 @@ const server = http.createServer((req, res) => {
 
   if (req.method === 'GET' && req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', printer: PRINTER_NAME }));
+    res.end(JSON.stringify({ status: 'ok' }));
     return;
   }
 
   if (req.method === 'POST' && req.url === '/print') {
+    if (!AGENT_TOKEN) {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, error: 'Endpoint desativado: configure PRINTER_AGENT_TOKEN' }));
+      return;
+    }
+
+    if (!isAuthorized(req)) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, error: 'Não autorizado: Token inválido ou ausente' }));
+      return;
+    }
+
     let body = '';
-    req.on('data', chunk => { body += chunk; });
+    let bodyBytes = 0;
+    let payloadTooLarge = false;
+    req.on('data', chunk => {
+      bodyBytes += chunk.length;
+      if (bodyBytes > MAX_BODY_BYTES) {
+        payloadTooLarge = true;
+        res.writeHead(413, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: 'Payload muito grande' }));
+        req.destroy();
+        return;
+      }
+      body += chunk;
+    });
     req.on('end', async () => {
+      if (payloadTooLarge) return;
       try {
         const payload = JSON.parse(body);
         const receiptData = payload.data || payload;

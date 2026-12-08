@@ -124,13 +124,12 @@ export default function PedidosCaixaPage() {
 
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 600);
+      const timeoutId = setTimeout(() => controller.abort(), 1500);
 
-      const response = await fetch('http://127.0.0.1:9123/print', {
+      const response = await fetch('/api/print', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': 'Bearer mauricio-pos-secret-2026'
         },
         body: JSON.stringify({
           type: 'ORDER_PRODUCTION',
@@ -140,7 +139,8 @@ export default function PedidosCaixaPage() {
       });
       clearTimeout(timeoutId);
 
-      if (response.ok) {
+      const resData = await response.json().catch(() => null);
+      if (response.ok && resData?.success) {
         return;
       }
     } catch {

@@ -8,11 +8,66 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { exec } = require('child_process');
+const crypto = require('crypto');
+const { execFile } = require('child_process');
 
-const PORT = process.env.PORT || 9123;
-const AGENT_TOKEN = process.env.PRINTER_AGENT_TOKEN || 'mauri-pos-secret-2026';
+function loadEnvFile(envPath, protectedKeys) {
+  if (!fs.existsSync(envPath)) return;
+  const lines = fs.readFileSync(envPath, 'utf-8').split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const match = line.match(/^\s*([\w.-]+)\s*=\s*(.*)?\s*$/);
+    if (!match) continue;
+    const key = match[1];
+    if (protectedKeys.has(key)) continue;
+    let val = (match[2] || '').trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    process.env[key] = val;
+  }
+}
+
+function loadEnv() {
+  const protectedKeys = new Set(Object.keys(process.env));
+  const rootDir = path.resolve(__dirname, '..');
+  loadEnvFile(path.join(rootDir, '.env'), protectedKeys);
+  loadEnvFile(path.join(rootDir, '.env.local'), protectedKeys);
+  loadEnvFile(path.join(__dirname, '.env'), protectedKeys);
+  loadEnvFile(path.join(__dirname, '.env.local'), protectedKeys);
+}
+loadEnv();
+
+const PORT = Number(process.env.PORT || 9123);
+const AGENT_TOKEN = (process.env.PRINTER_AGENT_TOKEN || '').trim();
 const PRINTER_NAME = process.env.PRINTER_NAME || 'POS-80(copy of 3)';
+const MAX_BODY_BYTES = 1024 * 1024;
+const ALLOWED_ORIGINS = new Set(
+  (process.env.PRINTER_ALLOWED_ORIGINS || 'http://localhost:3000,http://127.0.0.1:3000')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean)
+);
+
+if (!AGENT_TOKEN) {
+  console.error('[PRINTER-AGENT] ERRO: PRINTER_AGENT_TOKEN nao configurado nas variaveis de ambiente (.env.local).');
+  process.exit(1);
+}
+
+function isAuthorized(req) {
+  const authHeader = req.headers['authorization'];
+  if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
+    return false;
+  }
+  const provided = authHeader.slice(7).trim();
+  const expectedBuf = Buffer.from(AGENT_TOKEN, 'utf8');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  if (expectedBuf.length !== providedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+}
 
 function formatCurrency(val) {
   const num = Number(val || 0);
@@ -140,19 +195,9 @@ function printTextToWindowsPrinter(text) {
     const tempFile = path.join(os.tmpdir(), `receipt_${Date.now()}.txt`);
     fs.writeFileSync(tempFile, text, { encoding: 'utf-8' });
 
-    // Envia via PowerShell para a impressora configurada ou padrão (usando RAW spooler se disponível)
-    const escapedFile = tempFile.replace(/'/g, "''");
-    const escapedPrinter = PRINTER_NAME.replace(/'/g, "''");
     const scriptPath = path.resolve(__dirname, '..', 'scripts', 'print-raw.ps1');
 
-    let psCommand = '';
-    if (fs.existsSync(scriptPath)) {
-      psCommand = `powershell -NoProfile -ExecutionPolicy Bypass -File "${scriptPath}" -PrinterName "${escapedPrinter}" -FilePath "${escapedFile}"`;
-    } else {
-      psCommand = `powershell -NoProfile -NonInteractive -Command "if (Get-Printer -Name '${escapedPrinter}' -ErrorAction SilentlyContinue) { Get-Content -LiteralPath '${escapedFile}' -Encoding UTF8 | Out-Printer -Name '${escapedPrinter}' } else { Get-Content -LiteralPath '${escapedFile}' -Encoding UTF8 | Out-Printer }"`;
-    }
-
-    exec(psCommand, (error, stdout, stderr) => {
+    const handleExecResult = (error, stdout) => {
       // Remove arquivo temporário após envio
       try { fs.unlinkSync(tempFile); } catch {}
 
@@ -163,13 +208,30 @@ function printTextToWindowsPrinter(text) {
         console.log('[PRINTER-AGENT] Cupom despachado com sucesso para a fila de impressão!');
         resolve(stdout);
       }
-    });
+    };
+
+    if (fs.existsSync(scriptPath)) {
+      execFile(
+        'powershell',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, '-PrinterName', PRINTER_NAME, '-FilePath', tempFile],
+        handleExecResult
+      );
+    } else {
+      const escapedFile = tempFile.replace(/'/g, "''");
+      const escapedPrinter = PRINTER_NAME.replace(/'/g, "''");
+      const psScript = `if (Get-Printer -Name '${escapedPrinter}' -ErrorAction SilentlyContinue) { Get-Content -LiteralPath '${escapedFile}' -Encoding UTF8 | Out-Printer -Name '${escapedPrinter}' } else { Get-Content -LiteralPath '${escapedFile}' -Encoding UTF8 | Out-Printer }`;
+      execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], handleExecResult);
+    }
   });
 }
 
 const server = http.createServer(async (req, res) => {
-  // Configuração CORS para permitir requisições do navegador
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  // CORS restrito apenas às origens locais permitidas
+  const origin = req.headers['origin'];
+  if (origin && ALLOWED_ORIGINS.has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
@@ -185,7 +247,6 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({
       status: 'online',
       version: '1.2.0',
-      printer: PRINTER_NAME,
       timestamp: new Date().toISOString()
     }));
     return;
@@ -193,23 +254,29 @@ const server = http.createServer(async (req, res) => {
 
   // Endpoint de Impressão Direta
   if (req.method === 'POST' && req.url === '/print') {
-    const authHeader = req.headers['authorization'];
-    if (
-      authHeader !== `Bearer ${AGENT_TOKEN}` &&
-      authHeader !== 'Bearer mauri-pos-secret-2026' &&
-      authHeader !== 'Bearer mauricio-pos-secret-2026'
-    ) {
+    if (!isAuthorized(req)) {
       res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ error: 'Não autorizado: Token inválido ou ausente' }));
       return;
     }
 
     let body = '';
+    let bodyBytes = 0;
+    let payloadTooLarge = false;
     req.on('data', (chunk) => {
+      bodyBytes += chunk.length;
+      if (bodyBytes > MAX_BODY_BYTES) {
+        payloadTooLarge = true;
+        res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'Payload muito grande' }));
+        req.destroy();
+        return;
+      }
       body += chunk.toString();
     });
 
     req.on('end', async () => {
+      if (payloadTooLarge) return;
       try {
         const payload = JSON.parse(body);
         console.log(`[PRINTER-AGENT] Requisição de impressão recebida [Tipo: ${payload.type || 'VENDA'}]`);

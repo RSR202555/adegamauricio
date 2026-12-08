@@ -41,7 +41,6 @@ export async function updateSession(request: NextRequest) {
   const isLoginPage = pathname === "/login" || pathname.startsWith("/login/");
   const isPublicApp = pathname === "/atendimento" || pathname.startsWith("/atendimento");
   const isPublicApi = 
-    pathname.startsWith("/api/print") ||
     pathname.startsWith("/api/products") ||
     pathname.startsWith("/api/orders") ||
     pathname.startsWith("/api/tabs") ||
